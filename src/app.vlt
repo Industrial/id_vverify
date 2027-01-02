@@ -1,6 +1,7 @@
 -- The program: one verification pass as an effect, run once (`--once`) or
--- rerun on an id_effect Schedule (the daemon). `main` parses argv and runs it
--- under id_effect_cli's `run_main`, so the exit code follows the 0 / 1 / 101 /
+-- rerun on an id_effect Schedule (the daemon). `main` is id_effect_cli's
+-- `main_code`: a bad command line prints the usage and exits 2, and the
+-- program runs under `run_main`, so its exit code follows the 0 / 1 / 101 /
 -- 130 taxonomy and Ctrl-C (or systemd's SIGINT) interrupts with finalizers.
 --
 -- Parallelism: the paths are hashed by `for_each_par` under
@@ -13,7 +14,8 @@
 
 import std::time::{Duration, Instant, SystemTime, UNIX_EPOCH}
 
-import id_effect::{Concurrency, Effect, HNil, Never, Schedule, effect, fail, for_each_par, sleep, succeed, suspend}
+import id_effect::{Concurrency, Effect, HNil, Never, Schedule, effect, fail, for_each_par, from_result, sleep, succeed, suspend}
+import id_effect_cli::{Failed, Invocation}
 import nix_store_core::db
 import nix_store_core::db::ValidPath
 import nix_store_core::storepath::STORE_DIR
@@ -24,16 +26,9 @@ import crate::verify::{Checked, check, faults, recheck, tally}
 
 -- Why a pass, or the program, stopped.
 pub errors VerifyError
-  Usage String     "{0}"
   Database String  "store database: {0}"
   Publish String   "publishing: {0}"
   Faults usize     "{0} store path(s) corrupt, missing or unreadable"
-
--- An effect for a computed result: the planned failure stays typed.
-lifted : given <A: Send + 'static> Result A VerifyError -> Effect A VerifyError HNil
-lifted r =
-  | r is Ok a  = succeed a
-  | r is Err e = fail e
 
 now_secs : u64
 now_secs = (((SystemTime::now ()).duration_since UNIX_EPOCH).map (\d -> d.as_secs ())).unwrap_or 0
@@ -46,7 +41,7 @@ read_listing db_path =
 -- Every valid path, read on one connection that is closed again before the
 -- hashing starts.
 listing : String -> Effect (Vec ValidPath) VerifyError HNil
-listing db_path = suspend $ move \-> lifted $ read_listing db_path
+listing db_path = suspend $ move \-> from_result $ read_listing db_path
 
 -- One path: archive, hash, judge, and recheck a missing path's validity.
 checked : String -> ValidPath -> Effect Checked VerifyError HNil
@@ -71,7 +66,7 @@ pass o = effect!
   let all = ~checked_all(o.db.clone(), o.jobs, candidates);
   let p = Pass { store_dir: STORE_DIR.to_string(), finished: now_secs(), duration: started.elapsed().as_secs_f64(), tally: tally(all) };
   eprintln!("vverify: {} paths in {:.1}s: {} corrupt, {} missing, {} unreadable, {} vanished", p.tally.total, p.duration, p.tally.corrupt.len(), p.tally.missing.len(), p.tally.unreadable.len(), p.tally.vanished);
-  ~lifted(published(p, o.textfile_dir.clone(), o.report.clone()))
+  ~from_result(published(p, o.textfile_dir.clone(), o.report.clone()))
 
 -- `--once`: one pass, failing when it found a fault.
 pub once : Options -> Effect () VerifyError HNil
@@ -90,9 +85,6 @@ logged e =
   eprintln! \-> "vverify: pass failed: {e}"
   succeed (())
 
-guarded : Options -> Effect () Never HNil
-guarded o = ((pass o).map (\_ -> ())).catch logged
-
 -- Seconds until the first pass: what is left of the interval since the last
 -- recorded pass, so a restart (a deploy, a reboot) does not rerun a pass
 -- that is not due. No record, or one from the future, is due now or within
@@ -102,10 +94,11 @@ first_delay last now interval =
   | last is None   = 0
   | last is Some t = ((t.saturating_add interval).saturating_sub now).min interval
 
--- After `first`, run `make ()` and rerun it as `schedule` allows. The
--- repetition is the Schedule's, on the executor's clock: no timer loop.
-pub rerun : given <F: Fn() -> Effect<(), Never, HNil> + Send + Sync + 'static> Duration -> Schedule u64 () -> F -> Effect u64 Never HNil
-rerun first schedule make = ((sleep first : Effect () Never HNil)).then (Effect::repeat make schedule)
+-- After `first`, run `make ()` and rerun it as `schedule` allows; a failed
+-- run is `logged` and the next one still comes. The repetition is the
+-- Schedule's, on the executor's clock: no timer loop.
+pub rerun : given <A: Send + 'static, F: Fn() -> Effect<A, VerifyError, HNil> + Send + Sync + 'static> Duration -> Schedule u64 () -> F -> Effect u64 Never HNil
+rerun first schedule make = ((sleep first : Effect () Never HNil)).then (Effect::repeat_catching make schedule logged)
 
 recorded : Option String -> Option u64
 recorded textfile_dir = (textfile_dir.and_then (\d -> (std::fs::read_to_string $ metrics_path $ &d).ok ())).and_then (\t -> last_run $ &t)
@@ -116,7 +109,7 @@ daemon o = effect!
   let wait = first_delay(recorded(o.textfile_dir.clone()), now_secs(), o.interval);
   eprintln!("vverify: first pass in {}s, then every {}s", wait, o.interval);
   let opts = o.clone();
-  ~rerun(Duration::from_secs(wait), Schedule::spaced(Duration::from_secs(o.interval)), move || guarded(opts.clone()))
+  ~rerun(Duration::from_secs(wait), Schedule::spaced(Duration::from_secs(o.interval)), move || pass(opts.clone()))
 
 -- One pass or the daemon, as the options say.
 run : Options -> Effect () VerifyError HNil
@@ -124,46 +117,18 @@ run o =
   | o.once = once o
   | _      = ((daemon o).map (\_ -> ())).widen ()
 
--- The program for parsed options (or the usage error).
-pub program : Result Options String -> Effect () VerifyError HNil
-program parsed =
-  | parsed is Err why = fail $ Usage "{why}\n{USAGE}"
-  | parsed is Ok o    = run o
-
--- On a fiber of the runtime's executor: `run_main` polls its root fiber on
--- the calling thread, outside the tokio context the executor's timers and
--- the parallel children need, so the program runs as the root's child.
--- Structured: an interrupt of the root (Ctrl-C, SIGINT) interrupts and awaits
--- the child and every hashing fiber under it.
-supervised : Effect () VerifyError HNil -> Effect () VerifyError HNil
-supervised eff = effect!
-  let child = ~eff.fork();
-  ~child.join::<HNil>()
-
 cpus : usize
 cpus = ((std::thread::available_parallelism ()).map (\n -> n.get ())).unwrap_or 2
 
--- A failure as run_main prints it (`error: <this>`): run_main renders a
--- typed failure with Debug, so this Debug is the error's message (vwhy's
--- form). `--once` with faults says `error: vverify: 2 store path(s) corrupt,
+-- The command line (argv without the program name) as main_code reads it.
+pub invocation : &[String] -> usize -> Result (Invocation Options) String
+invocation args n = (parse_args args n).map (\o -> Invocation::Run o)
+
+-- The process. A failure prints as `error: vverify: <message>`, not as
+-- Debug: `--once` with faults says `error: vverify: 2 store path(s) corrupt,
 -- missing or unreadable`, not `error: Faults(2)`.
-pub data Failed
-  message (Box str)
-
-instance std::fmt::Debug Failed
-  fmt : &Self -> &mut std::fmt::Formatter -> std::fmt::Result
-  fmt it f = f.write_str (&it.message)
-
-pub failed : VerifyError -> Failed
-failed e = Failed {
-  message = "vverify: {e}".into_boxed_str (),
-}
-
--- The process.
 pub main_code : std::process::ExitCode
-main_code =
-  args = ((std::env::args ()).skip 1).collect () : Vec String
-  id_effect_cli::run_main ((supervised $ program $ parse_args (&args) (cpus ())).map_err failed) HNil (id_effect_cli::RunMainConfig::default ())
+main_code = id_effect_cli::main_code (\args -> invocation args (cpus ())) (\o -> (run o).map_err (Failed::prefixed "vverify")) USAGE
 
 test "the first pass waits out the rest of the interval"
   assert_eq! \-> first_delay None 1000 600 \-> 0
@@ -171,7 +136,7 @@ test "the first pass waits out the rest of the interval"
   assert_eq! \-> first_delay (Some 100) 1000 600 \-> 0
   assert_eq! \-> first_delay (Some 5000) 1000 600 \-> 600
 
-test "the schedule reruns a pass, after the first delay"
+test "the schedule reruns a pass, after the first delay, failed or not"
   runs    = std::sync::Arc::new $ std::sync::atomic::AtomicU64::new 0
   counter = runs.clone ()
   make    = move \-> counted $ counter.clone ()
@@ -181,19 +146,19 @@ test "the schedule reruns a pass, after the first delay"
   assert_eq! \-> runs.load std::sync::atomic::Ordering::SeqCst \-> 3
 
 @cfg test
-counted : std::sync::Arc std::sync::atomic::AtomicU64 -> Effect () Never HNil
+counted : std::sync::Arc std::sync::atomic::AtomicU64 -> Effect () VerifyError HNil
 counted n = suspend $ move \-> bump n
 
+-- Every other run fails; the daemon goes on regardless.
 @cfg test
-bump : std::sync::Arc std::sync::atomic::AtomicU64 -> Effect () Never HNil
+bump : std::sync::Arc std::sync::atomic::AtomicU64 -> Effect () VerifyError HNil
 bump n =
-  n.fetch_add 1 std::sync::atomic::Ordering::SeqCst
-  succeed (())
+  | (n.fetch_add 1 std::sync::atomic::Ordering::SeqCst).is_multiple_of 2 = fail $ Faults 1
+  | _                                                                   = succeed (())
 
-test "a usage error carries the usage line"
-  exit = id_effect::testing::run_test $ program $ Err $ "unknown argument: -x".to_string ()
-  err  = (exit.into_result ().err ().and_then (\c -> c.fail_option ())).map (\e -> e.to_string ())
-  assert! \-> (err.map (\e -> e.contains USAGE && e.contains "-x")).unwrap_or false
+test "the command line runs the options or refuses with the reason"
+  assert_eq! \-> invocation (&["--once".to_string ()]) 4 \-> Ok $ Invocation::Run $ (parse_args (&["--once".to_string ()]) 4).expect "options"
+  assert_eq! \-> invocation (&["-x".to_string ()]) 4 \-> Err $ "unknown argument: -x".to_string ()
 
 test "a missing database fails the pass with its path"
   o    = (parse_args (&["--once".to_string (), "--db".to_string (), "/nonexistent/vverify.sqlite".to_string ()]) 2).expect "options"
@@ -206,13 +171,14 @@ test "a fault fails --once, a clean pass does not"
   assert! \-> (id_effect::testing::run_test $ judged 2).into_result ().is_err ()
 
 test "a failure prints as its message, not as Debug"
+  failed  = Failed::prefixed "vverify"
   faulted = failed $ Faults 2
   shown   = format! \-> "{faulted | ?}"
   assert_eq! \-> shown \-> "vverify: 2 store path(s) corrupt, missing or unreadable"
   assert! \-> !shown.contains "Faults("
-  exit = id_effect::testing::run_test $ (judged 2).map_err failed
+  exit = id_effect::testing::run_test $ (judged 2).map_err (Failed::prefixed "vverify")
   err  = (exit.into_result ().err ().and_then (\c -> c.fail_option ())).map (\e -> format! \-> "{e | ?}")
   assert_eq! \-> err \-> Some $ "vverify: 2 store path(s) corrupt, missing or unreadable".to_string ()
-  usage       = failed $ Usage $ "bad".to_string ()
-  usage_shown = format! \-> "{usage | ?}"
-  assert_eq! \-> usage_shown \-> "vverify: bad"
+  database       = failed $ Database $ "bad".to_string ()
+  database_shown = format! \-> "{database | ?}"
+  assert_eq! \-> database_shown \-> "vverify: store database: bad"
