@@ -21,20 +21,20 @@ build = "build.rs"
 [dependencies]
 # One id_effect version per build (types do not unify): pinned exactly, like
 # nix-store-core and every other consumer.
-id_effect = "=0.13.0"
-id_effect_cli = "=0.13.0"
+id_effect = "=0.15.0"
+id_effect_cli = "=0.15.0"
 # The store primitives (NAR hashing, hashes, the store database). default.nix
 # roots its source at rust/tools so the path resolves.
-nix-store-core = { package = "id_vstore", version = "=0.1.0" }
+nix-store-core = { package = "id_vstore", version = "=0.3.1" }
 # The connection type; the same version nix-store-core's db opens.
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 # String escaping for the JSON report.
 serde_json = "1"
 
 [dev-dependencies]
 # Test store databases with Nix's schema (nix-store-core's `testdb`), for the
 # tests only: the build keeps core's plain API.
-nix-store-core = { package = "id_vstore", version = "=0.1.0", features = ["test-support"] }
+nix-store-core = { package = "id_vstore", version = "=0.3.1", features = ["test-support"] }
 
 # Voltaic as a library: build.rs compiles src/*.vlt into OUT_DIR. Pinned
 # exactly; 0.2.0 has silent miscompiles that 0.2.1 fixes.
