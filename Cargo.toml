@@ -1,6 +1,6 @@
 [package]
 name = "id_vverify"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 authors = ["Industrial <tom.wieland@gmail.com>"]
 description = "Scheduled parallel verification of the Nix store against its database, reported as JSON and node_exporter textfile metrics"
